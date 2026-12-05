@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Refresh stale Intel GPU temperatures while all Intel GPUs are idle.
+set -uo pipefail
+shopt -s nullglob
+export LC_ALL=C
+
+THRESHOLD=40
+POLL_INTERVAL=30
+UTIL_THRESHOLD=5
+LOG_LEVEL=${LOG_LEVEL:-WARN}
+ONCE=0
+declare -A GPU_THRESHOLD=()
+
+usage() {
+    echo "Usage: $0 [--threshold °C] [-i seconds] [-u percent] [-l ERROR|WARN|INFO|DEBUG] [--gpu-threshold PCI=°C] [--once]"
+}
+
+while (( $# )); do
+    case "$1" in
+        --threshold|-i|-u|-l|--log-level)
+            (( $# >= 2 )) || { usage >&2; exit 2; }
+            case "$1" in
+                --threshold) THRESHOLD=$2 ;;
+                -i) POLL_INTERVAL=$2 ;;
+                -u) UTIL_THRESHOLD=$2 ;;
+                *)  LOG_LEVEL=$2 ;;
+            esac
+            shift 2 ;;
+        --gpu-threshold)
+            (( $# >= 2 )) || { usage >&2; exit 2; }
+            if [[ $2 =~ ^([[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7])=(0|[1-9][0-9]{0,2})$ ]]; then
+                bdf=${BASH_REMATCH[1],,}
+                value=${BASH_REMATCH[2]}
+                (( value <= 150 )) || { usage >&2; exit 2; }
+                GPU_THRESHOLD[$bdf]=$value
+            else
+                usage >&2; exit 2
+            fi
+            shift 2 ;;
+        --once) ONCE=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+
+for value in "$THRESHOLD" "$POLL_INTERVAL" "$UTIL_THRESHOLD"; do
+    [[ $value =~ ^(0|[1-9][0-9]{0,5})$ ]] || { usage >&2; exit 2; }
+done
+(( THRESHOLD <= 150 && POLL_INTERVAL > 0 && UTIL_THRESHOLD <= 100 )) || {
+    usage >&2; exit 2;
+}
+
+LOG_LEVEL=${LOG_LEVEL^^}
+case "$LOG_LEVEL" in
+    ERROR|WARN|INFO|DEBUG) ;;
+    *) usage >&2; exit 2 ;;
+esac
+declare -A LEVEL=([ERROR]=0 [WARN]=1 [INFO]=2 [DEBUG]=3)
+log() {
+    local level=$1; shift
+    if (( LEVEL[$level] <= LEVEL[$LOG_LEVEL] )); then
+        printf '%s: %s\n' "$level" "$*" >&2
+    fi
+}
+
+for cmd in nvtop jq vulkaninfo timeout; do
+    command -v "$cmd" >/dev/null || { log ERROR "Missing dependency: $cmd"; exit 1; }
+done
+
+# nvtop >= 3.3.2 supports sampled Intel utilization. Newer builds expose .pci.
+# With older JSON, use a conservative Intel-device count, never array ordering.
+util_state() {
+    local snapshot
+    snapshot=$(timeout -k 2s 15s nvtop -s -d 10 2>/dev/null) || return 1
+    jq -er --argjson limit "$UTIL_THRESHOLD" '
+        def util:
+            if type == "number" then .
+            elif type == "string" then
+                if test("^[0-9]+(\\.[0-9]+)?%?$") then sub("%$"; "") | tonumber
+                else null end
+            else null end;
+        $ARGS.positional as $expected |
+        if type != "array" or length == 0 then "unknown"
+        else
+            (if all(.[]; (.pci // "") == "") then
+                map(select((.device_name // "") | test("Intel|Arc|Battlemage|Alchemist|DG2"; "i"))) |
+                if length == ($expected | length) then . else [] end
+            else
+                map(. as $gpu | select($expected | index($gpu.pci))) |
+                if (map(.pci) | sort) == ($expected | sort) then . else [] end
+            end) |
+            map(.gpu_util | util) |
+            if length == 0 or any(.[]; . == null or . < 0 or . > 100) then "unknown"
+            elif any(.[]; . > $limit) then "busy"
+            else "idle" end
+        end
+    ' --args "$@" <<< "$snapshot"
+}
+
+poll() {
+    local driver index dev bdf sensor temp temp_c state output threshold
+    local -a gpus=() hot=()
+
+    # The PCI driver directories identify devices without any GPU index mapping.
+    for driver in xe i915; do
+        case "$driver" in xe) index=2 ;; i915) index=1 ;; esac
+        for dev in /sys/bus/pci/drivers/"$driver"/????:??:??.?; do
+            [[ -d $dev ]] || continue
+            bdf=${dev##*/}
+            gpus+=("$bdf")
+            temp=
+            for sensor in "$dev"/hwmon/hwmon*/temp"$index"_input; do
+                if read -r temp 2>/dev/null < "$sensor" &&
+                   [[ $temp =~ ^[0-9]{1,6}$ ]] && (( 10#$temp > 0 )); then
+                    temp=$((10#$temp))
+                    break
+                fi
+                temp=
+            done
+            if [[ -z $temp ]]; then
+                log DEBUG "$bdf ($driver): package temperature unavailable"
+                continue
+            fi
+            printf -v temp_c '%d.%d' "$((temp / 1000))" "$((temp % 1000 / 100))"
+            threshold=${GPU_THRESHOLD[$bdf]:-$THRESHOLD}
+            log DEBUG "$bdf ($driver): ${temp_c}°C (threshold=${threshold}°C)"
+            if (( temp > threshold * 1000 )); then
+                hot+=("$bdf=$temp_c°C (threshold=${threshold}°C)")
+            fi
+        done
+    done
+
+    if (( ${#gpus[@]} == 0 )); then
+        log WARN "No xe or i915 GPUs found; will retry"
+        return
+    fi
+    (( ${#hot[@]} )) || return 0
+
+    state=$(util_state "${gpus[@]}") || state=unknown
+    case "$state" in
+        busy) log DEBUG "Intel GPU busy; skipping wake"; return ;;
+        idle) ;;
+        *) log WARN "Intel GPU utilization unavailable or GPU list incomplete; skipping wake"; return ;;
+    esac
+
+    log INFO "Idle, above configured threshold: ${hot[*]}; running vulkaninfo"
+    if output=$(timeout -k 2s 20s vulkaninfo --summary 2>&1); then
+        log DEBUG "$output"
+    else
+        log WARN "vulkaninfo failed or timed out"
+        log DEBUG "$output"
+    fi
+}
+
+trap 'exit 0' INT TERM
+log INFO "Monitoring xe/i915: threshold=${THRESHOLD}°C interval=${POLL_INTERVAL}s utilization=${UTIL_THRESHOLD}%"
+while true; do
+    poll
+    (( ONCE )) && break
+    sleep "$POLL_INTERVAL"
+done
